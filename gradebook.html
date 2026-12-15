@@ -1,0 +1,92 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Aqua Room gradebook</title>
+<style>
+:root{--bg:#f2f8fb;--fg:#0d2b3e;--card:#fff;--line:#c5d9e6;--blue:#1257a8;--bad:#c0362c;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#071c2a;--fg:#e6f4f5;--card:#0e2f43;--line:#24536b;--blue:#69b1ff;--bad:#ff8b80;color-scheme:dark}}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,sans-serif}
+h1{margin:0 0 8px;color:var(--blue)}button,input,select,textarea{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 9px}
+button{cursor:pointer;border-color:var(--blue)}.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0;align-items:center}
+.scroll{overflow:auto;max-height:70vh;background:var(--card);border:1px solid var(--line)}table{border-collapse:collapse}td,th{border:1px solid var(--line);padding:4px 6px;white-space:nowrap;text-align:left;vertical-align:top}
+th:first-child,td:first-child{position:sticky;left:0;background:var(--card)}td input{width:64px}.diff{border:2px solid var(--bad)}small{display:block;opacity:.75}#msg{color:var(--bad)}textarea{width:min(100%,560px)}
+@media print{.no{display:none}.scroll{max-height:none;overflow:visible}td input,select{border:0}}
+</style></head><body>
+<h1>Class record</h1>
+<div class="row no"><input id="cid" size="42" placeholder="Google OAuth client ID"><button id="login">Sign in with Google</button><select id="course" hidden></select><button id="sync" hidden>Sync now</button><a href="/">Back to Aqua Room</a></div>
+<p id="msg" role="status"></p>
+<div id="app" hidden>
+<details class="no"><summary>Grading setup for this course</summary>
+<p>Category weights and period weights must each total 100. The scale reads “lowest percent=grade”. Check all three against your university’s policy.</p>
+<div class="row"><label>Categories<br><textarea id="cats"></textarea></label></div><div class="row"><label>Periods<br><textarea id="pers"></textarea></label></div><div class="row"><label>Scale<br><textarea id="scale"></textarea></label><button id="savecfg">Save setup</button></div></details>
+<div class="row no"><button id="addcol">Add manual column</button><button id="addgame">Import game results</button><button id="addcw">New Classroom activity</button><button id="push">Send drafts to Classroom</button><button id="csv">Export CSV</button><button onclick="print()">Print or save PDF</button><button id="bak">Back up</button><label>Restore <input type="file" id="res" accept=".json"></label></div>
+<p class="no">Set each column’s category and period. A blank score in a counted column gives INC. Red border: your score differs from Classroom. Clear the cell to use Classroom’s again. Records are saved in this browser only, so back them up.</p>
+<div class="scroll"><table id="t"></table></div></div>
+<script src="https://accounts.google.com/gsi/client"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+<script src="/firebase-config.js"></script><script src="/shim.js"></script>
+<script>
+const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';'),say=t=>$('#msg').textContent=t;
+let token='',course='',students=[],work=[],subs={},S;
+$('#cid').value=localStorage.getItem('gb_cid')||'';
+async function api(path,opt={}){const r=await fetch('https://classroom.googleapis.com/v1/'+path,{...opt,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'}});
+ const j=await r.json().catch(()=>({}));if(!r.ok)throw Error(r.status==401?'Your Google session expired. Sign in again.':j.error?.message||'Google request failed ('+r.status+')');return j}
+async function all(path,key){let out=[],p='';do{const j=await api(path+(path.includes('?')?'&':'?')+'pageSize=100'+(p?'&pageToken='+p:''));out.push(...(j[key]||[]));p=j.nextPageToken}while(p);return out}
+const run=f=>async e=>{try{say('');await f(e)}catch(x){say(x.message)}};
+$('#login').onclick=run(()=>{const id=$('#cid').value.trim();if(!id)throw Error('Paste your OAuth client ID first. See the setup notes.');localStorage.setItem('gb_cid',id);
+ google.accounts.oauth2.initTokenClient({client_id:id,scope:['courses.readonly','rosters.readonly','coursework.students'].map(s=>'https://www.googleapis.com/auth/classroom.'+s).join(' '),
+ callback:run(async r=>{if(r.error)throw Error('Google sign-in failed: '+r.error);token=r.access_token;const c=await all('courses?teacherId=me&courseStates=ACTIVE','courses');
+  if(!c.length)throw Error('This account teaches no active Classroom courses.');
+  $('#course').innerHTML=c.map(x=>`<option value="${esc(x.id)}">${esc(x.name)} ${esc(x.section||'')}</option>`).join('');$('#course').hidden=$('#sync').hidden=false;await load()})}).requestAccessToken()});
+const blank=()=>({cats:'Quizzes=20\nAssignments=20\nPerformance=20\nExam=40',pers:'Prelim=30\nMidterm=30\nFinal=40',scale:'97=1.00\n94=1.25\n91=1.50\n88=1.75\n85=2.00\n82=2.25\n79=2.50\n76=2.75\n75=3.00\n0=5.00',cols:[],meta:{},ov:{},mark:{},link:{},log:[]});
+const save=()=>localStorage.setItem('gb_'+course,JSON.stringify(S)),log=x=>{S.log.push({at:new Date().toISOString(),x});save()};
+async function load(){course=$('#course').value;say('Syncing…');const b='courses/'+course;
+ const [st,cw,sb]=await Promise.all([all(b+'/students','students'),all(b+'/courseWork','courseWork'),all(b+'/courseWork/-/studentSubmissions','studentSubmissions')]);
+ students=st.map(s=>({id:s.userId,name:s.profile.name.fullName})).sort((a,b)=>a.name.localeCompare(b.name));work=cw;subs={};sb.forEach(s=>subs[s.courseWorkId+'|'+s.userId]=s);
+ S={...blank(),...JSON.parse(localStorage.getItem('gb_'+course)||'{}')};log('Synced from Classroom');['cats','pers','scale'].forEach(k=>$('#'+k).value=S[k]);$('#app').hidden=false;draw();say('Synced '+new Date().toLocaleString())}
+$('#course').onchange=$('#sync').onclick=run(load);
+const pairs=t=>t.split('\n').filter(l=>l.trim()).map(l=>{const[a,b]=l.split('=');return[a.trim(),(b||'').trim()]});
+const cols=()=>[...work.map(w=>({id:w.id,title:w.title,max:w.maxPoints||0,cw:w})),...S.cols];
+const remote=(c,u)=>{const s=subs[c+'|'+u];return s?.assignedGrade??s?.draftGrade};
+const score=(c,u)=>S.ov[c+'|'+u]??(c.startsWith('L')?undefined:remote(c,u));
+function status(c,u){const s=subs[c.id+'|'+u];if(!s)return'';const d=c.cw.dueDate,t=c.cw.dueTime||{},past=d&&Date.now()>Date.UTC(d.year,d.month-1,d.day,t.hours||0,t.minutes||0);
+ const n=s.state=='RETURNED'?'Returned':s.state=='TURNED_IN'?'Awaiting review':past?'Missing':'Assigned';return n+(s.late&&n!='Missing'?', late':'')}
+const trans=p=>pairs(S.scale).map(([m,g])=>[+m,g]).sort((a,b)=>b[0]-a[0]).find(([m])=>p+1e-9>=m)?.[1]??'?';
+function period(u,p){let sum=0;for(const[cat,w]of pairs(S.cats)){if(!+w)continue;const list=cols().filter(c=>c.max>0&&S.meta[c.id]?.cat==cat&&S.meta[c.id]?.per==p);if(!list.length)return null;
+ let got=0,max=0;for(const c of list){const v=score(c.id,u);if(v===undefined)return'INC';got+=v;max+=c.max}sum+=got/max*w}return sum}
+function grades(u){const ps=pairs(S.pers).map(([p,w])=>[period(u,p),+w]);let fin='—',g='—';
+ if(S.mark[u])g=S.mark[u];else if(ps.some(x=>x[0]=='INC'))g='INC';else if(ps.every(x=>x[0]!==null)){const v=ps.reduce((a,[s,w])=>a+s*w/100,0);fin=v.toFixed(2);g=trans(v)}
+ return[...ps.map(([v])=>v===null?'—':v=='INC'?v:v.toFixed(2)),fin,g]}
+const opts=(list,v)=>['',...list].map(o=>`<option ${o==v?'selected':''}>${esc(o)}</option>`).join('');
+function draw(){const C=cols(),P=pairs(S.pers).map(x=>x[0]);
+ $('#t').innerHTML=`<tr><th>Student</th>${C.map(c=>`<th>${c.cw?.alternateLink?`<a href="${esc(c.cw.alternateLink)}" target="_blank" rel="noopener">${esc(c.title)}</a>`:esc(c.title)}<small>out of ${c.max}</small><select data-m="cat" data-c="${c.id}" aria-label="Category">${opts(pairs(S.cats).map(x=>x[0]),S.meta[c.id]?.cat)}</select><br><select data-m="per" data-c="${c.id}" aria-label="Period">${opts(P,S.meta[c.id]?.per)}</select></th>`).join('')}${[...P,'Percent','Grade','Mark'].map(h=>`<th>${esc(h)}</th>`).join('')}</tr>`+
+ students.map((s,i)=>`<tr><td>${esc(s.name)}</td>${C.map((c,j)=>{const k=c.id+'|'+s.id,r=c.cw?remote(c.id,s.id):undefined;return`<td><input inputmode="decimal" data-r="${i}" data-j="${j}" data-k="${k}" value="${score(c.id,s.id)??''}" class="${r!==undefined&&S.ov[k]!==undefined&&S.ov[k]!=r?'diff':''}" title="${r===undefined?'':'Classroom: '+r}" aria-label="${esc(s.name+', '+c.title)}"><small>${c.cw?status(c,s.id):''}</small></td>`}).join('')}${grades(s.id).map(g=>`<td><b style="${g=='5.00'||g=='INC'?'color:var(--bad)':''}">${esc(g)}</b></td>`).join('')}<td><select data-mark="${s.id}" aria-label="Mark">${opts(['INC','DRP','W'],S.mark[s.id])}</select></td></tr>`).join('')}
+function put(el,val){const k=el.dataset.k,c=cols()[el.dataset.j];val=val.trim();const old=S.ov[k];if(val==='')delete S.ov[k];else if(isFinite(val)&&+val>=0&&(!c.max||+val<=c.max))S.ov[k]=+val;else return say(`Enter a number from 0 to ${c.max}.`);
+ if(old!==S.ov[k])log(`${k}: ${old??'blank'} to ${S.ov[k]??'blank'}`)}
+$('#t').onchange=e=>{const x=e.target,d=x.dataset;if(d.k)put(x,x.value);else if(d.m){(S.meta[d.c]??={})[d.m]=x.value;save()}else{S.mark[d.mark]=x.value;log(`Mark ${d.mark}: ${x.value}`)}setTimeout(()=>{const f=document.activeElement?.dataset?.k;draw();if(f)$(`[data-k="${f}"]`)?.focus()})};
+$('#t').onkeydown=e=>{const d=e.target.dataset,m={Enter:1,ArrowDown:1,ArrowUp:-1}[e.key];if(d.k&&m){e.preventDefault();$(`[data-r="${+d.r+m}"][data-j="${d.j}"]`)?.focus()}};
+$('#t').onpaste=e=>{const d=e.target.dataset;if(!d.k)return;e.preventDefault();e.clipboardData.getData('text').replace(/\r/g,'').replace(/\n$/,'').split('\n').forEach((line,i)=>line.split('\t').forEach((v,j)=>{const el=$(`[data-r="${+d.r+i}"][data-j="${+d.j+j}"]`);if(el)put(el,v)}));draw()};
+$('#savecfg').onclick=run(()=>{for(const k of['cats','pers']){const t=pairs($('#'+k).value).reduce((a,x)=>a+Number(x[1]),0);if(Math.abs(t-100)>.001)throw Error((k=='cats'?'Category':'Period')+' weights must total 100. They total '+t+'.')}
+ ['cats','pers','scale'].forEach(k=>S[k]=$('#'+k).value);log('Grading setup changed');draw();say('Setup saved.')});
+const ask=(q,d)=>{const v=prompt(q,d);if(!v)throw Error('Cancelled.');return v.trim()};
+const newCol=(title,max)=>{if(!(max>0))throw Error('Maximum score must be above 0.');const c={id:'L'+Date.now(),title,max};S.cols.push(c);log('Added column '+title);return c};
+$('#addcol').onclick=run(()=>{newCol(ask('Column title (for example, Prelim exam)'),+ask('Maximum score','100'));draw()});
+$('#addgame').onclick=run(async()=>{const code=ask('Aqua Room class code').toLowerCase(),field=ask('Which result: score, best or wave?','score');if(!['score','best','wave'].includes(field))throw Error('Choose score, best or wave.');
+ const target=+ask('Game result that earns full marks','100'),max=+ask('Points this column is worth','20');if(!(target>0))throw Error('Full-marks result must be above 0.');
+ const db=await claude.use('db'),players=await new Promise((ok,no)=>{let off;off=db.collection('players').where('t','==',code).onSnapshot(s=>{ok(s.docs.map(d=>({u:d.id,...d.data()})));setTimeout(()=>off&&off())},no)});
+ if(!players.length)throw Error('No players found for that class code.');
+ const found=[];for(const s of students){let p=players.find(p=>p.u==S.link[s.id])||players.find(p=>(p.name||'').trim().toLowerCase()==s.name.toLowerCase());
+  if(!p){const u=prompt(`Game username for ${s.name}? Leave blank to skip.\n${players.map(p=>p.u+' ('+p.name+')').join(', ')}`);p=players.find(x=>x.u==(u||'').trim())}
+  if(p){S.link[s.id]=p.u;found.push([s.id,Math.round(Math.min((p[field]||0)/target,1)*max*100)/100])}}
+ const c=newCol(`Aqua Room ${field}`,max);found.forEach(([u,v])=>S.ov[c.id+'|'+u]=v);save();draw();say(`Imported ${found.length} of ${students.length} students. Game results are reported by each player’s device, so review them before counting them.`)});
+$('#addcw').onclick=run(async()=>{const title=ask('Activity title'),maxPoints=+ask('Maximum points','100');if(!confirm(`Publish “${title}” to students now?`))return;
+ await api(`courses/${course}/courseWork`,{method:'POST',body:JSON.stringify({title,maxPoints,workType:'ASSIGNMENT',state:'PUBLISHED'})});await load()});
+$('#push').onclick=run(async()=>{const list=Object.entries(S.ov).map(([k,v])=>({s:subs[k],v})).filter(x=>x.s?.associatedWithDeveloper&&x.s.draftGrade!==x.v);
+ if(!list.length)throw Error('Nothing to send. Google only accepts grades for activities created with “New Classroom activity”.');
+ if(!confirm(`Send ${list.length} draft grade(s)? ${list.filter(x=>x.s.draftGrade!==undefined).length} will replace an existing draft. Students see nothing until you return the work in Classroom.`))return;
+ let ok=0;const bad=[];for(const{s,v}of list){try{await api(`courses/${course}/courseWork/${s.courseWorkId}/studentSubmissions/${s.id}?updateMask=draftGrade`,{method:'PATCH',body:JSON.stringify({draftGrade:v})});ok++}catch(x){bad.push(x.message)}}
+ log(`Sent ${ok} drafts, ${bad.length} failed`);await load();say(`Sent ${ok}. ${bad.length?bad.length+' failed: '+bad[0]:''}`)});
+function down(name,text,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click()}
+const cell=v=>{v=String(v??'');if(/^[=+\-@]/.test(v))v="'"+v;return'"'+v.replace(/"/g,'""')+'"'};
+$('#csv').onclick=()=>{const C=cols(),rows=[['Student',...C.map(c=>c.title+' / '+c.max),...pairs(S.pers).map(x=>x[0]),'Percent','Grade'],...students.map(s=>[s.name,...C.map(c=>score(c.id,s.id)),...grades(s.id)])];down('class-record.csv','\ufeff'+rows.map(r=>r.map(cell).join(',')).join('\r\n'),'text/csv')};
+$('#bak').onclick=()=>down('gradebook-backup.json',JSON.stringify({course,data:S}),'application/json');
+$('#res').onchange=run(async e=>{const j=JSON.parse(await e.target.files[0].text());if(j.course!=course)throw Error('That backup belongs to a different course.');if(!confirm('Replace this course’s records with the backup?'))return;S={...blank(),...j.data};save();await load()});
+</script></body></html>
